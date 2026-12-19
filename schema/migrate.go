@@ -16,6 +16,7 @@ package schema
 
 import (
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io/fs"
@@ -84,13 +85,18 @@ func Migrate(ctx context.Context, pool *pgxpool.Pool, fsys fs.FS, roleUsernames 
 	}()
 
 	// Wrap the caller's pgx pool as a database/sql handle for golang-migrate.
-	// OpenDBFromPool does NOT take ownership: closing this sql.DB instance
-	// leaves the pool open for the caller to manage.
-	sqlDB := stdlib.OpenDBFromPool(pool)
+	// Closing this sql.DB instance leaves the pool open for the caller to manage.
+	connector := &trackingConnector{inner: stdlib.GetPoolConnector(pool)}
+	sqlDB := sql.OpenDB(connector)
+	sqlDB.SetMaxIdleConns(0)
 	driver, err = migratepgx.WithInstance(sqlDB, &migratepgx.Config{
 		MigrationsTable: resolvedOptions.MigrationsTable,
 	})
 	if err != nil {
+		// WithInstance keeps the connection it checked out when it fails (for example on
+		// a lock timeout), which would leave the caller's pool unable to close
+		_ = sqlDB.Close()
+		connector.release()
 		return fmt.Errorf("init migration driver: %w", err)
 	}
 

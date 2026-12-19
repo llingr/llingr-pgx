@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/georgysavva/scany/v2/pgxscan"
+	migratedb "github.com/golang-migrate/migrate/v4/database"
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
 	"github.com/llingr/llingr-pgx/roles"
@@ -348,5 +349,73 @@ func TestMigrate_SourceFailureReportsWithoutDirtyVersion(t *testing.T) {
 	}
 	if strings.Contains(err.Error(), "dirty at version") {
 		t.Fatalf("no version should be reported dirty, got: %v", err)
+	}
+}
+
+// TestMigrate_LockTimeoutLeavesNoConnectionAcquired holds the table's advisory lock past the
+// pool's lock_timeout and expects the failed Migrate to leave the pool closable.
+func TestMigrate_LockTimeoutLeavesNoConnectionAcquired(t *testing.T) {
+	if testing.Short() {
+		t.Skip("skipping testcontainers integration test in -short mode")
+	}
+	ctx := context.Background()
+	host, port := startProvisionedPostgres(t)
+
+	roleUsernames := roles.NewPlaceholderBuilder().
+		WithOwner(testUsername[roles.OwnerRole]).
+		MustBuild()
+
+	ownerURL := fmt.Sprintf("postgres://%s:%s@%s:%s/%s?sslmode=disable",
+		testUsername[roles.OwnerRole], testPassword, host, port, testDatabase)
+	holderPool, err := connect.Connect(ctx, ownerURL)
+	if err != nil {
+		t.Fatalf("holder pool: %v", err)
+	}
+	defer holderPool.Close()
+	migratingPool, err := connect.Connect(ctx, ownerURL+"&lock_timeout=300")
+	if err != nil {
+		t.Fatalf("migrating pool: %v", err)
+	}
+
+	const table = "lock_probe"
+	var databaseName, schemaName string
+	if err = holderPool.QueryRow(ctx, "SELECT current_database(), current_schema()").
+		Scan(&databaseName, &schemaName); err != nil {
+		t.Fatalf("read the database and schema names: %v", err)
+	}
+	lockID, err := migratedb.GenerateAdvisoryLockId(databaseName, schemaName, table)
+	if err != nil {
+		t.Fatalf("advisory lock id: %v", err)
+	}
+	held, err := holderPool.Acquire(ctx)
+	if err != nil {
+		t.Fatalf("acquire the holder connection: %v", err)
+	}
+	defer held.Release()
+	if _, err = held.Exec(ctx, "SELECT pg_advisory_lock($1)", lockID); err != nil {
+		t.Fatalf("hold the advisory lock: %v", err)
+	}
+
+	err = schema.Migrate(ctx, migratingPool, fstest.MapFS{
+		"001_probe.up.sql": &fstest.MapFile{Data: []byte("SELECT 1;")},
+	}, roleUsernames, schema.WithMigrationsTable(table))
+	if err == nil || !strings.Contains(err.Error(), "lock timeout") {
+		t.Fatalf("expected a lock timeout error, got: %v", err)
+	}
+	acquired := migratingPool.Stat().AcquiredConns()
+
+	// a leaked connection makes Close wait forever, so bound it and report instead of hanging
+	closed := make(chan struct{})
+	go func() {
+		migratingPool.Close()
+		close(closed)
+	}()
+	select {
+	case <-closed:
+	case <-time.After(10 * time.Second):
+		t.Fatalf("the caller's pool did not close, %d connections acquired", acquired)
+	}
+	if acquired != 0 {
+		t.Fatalf("a failed migration left %d connections acquired in the caller's pool", acquired)
 	}
 }
